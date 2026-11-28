@@ -7,17 +7,16 @@ license = "MIT"
 publish = false
 
 [dependencies]
-anyhow = "1"
+anyhow = "1.0.105"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", package = "gpui-kit", rev = "6f2a223b2ac71af0e9f654a913ce33227a4ea258" }
-alacritty_terminal = "0.25.1"
-parking_lot = "0.12.5"
-futures = "0.3"
+alacritty_terminal = "0.26.0"
+futures = "0.3.34"
 serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
+toml = "1.2.3"
 shell-words = "1.1.1"
 libc = "0.2.191"
-rust-i18n = "4.2"
-url = "2.5"
+rust-i18n = "4.2.4"
+url = "2.5.9"
 
 # Workaround for KWin (6.8) offsetting the ext-background-effect blur region by
 # the window geometry, although the protocol defines it in surface-local

@@ -3,6 +3,7 @@ use super::{
     input::selection_columns, viewport_start, BufferSnapshot, TerminalEventProxy, TerminalView,
 };
 use crate::colors::{palette_for, Palette};
+use crate::keybinds::{self, Action};
 use crate::settings::ScrollbarVisibility;
 use crate::theme::ThemeChoice;
 use alacritty_terminal::{
@@ -336,6 +337,8 @@ impl Render for TerminalView {
                 )
             })
             .context_menu(move |menu, _window, cx| {
+                let bindings = view.read(cx).settings.keybinds.clone();
+                let keys = |action: Action| keybinds::keys_for(&bindings, &action);
                 let (focus_handle, has_selection, link) = {
                     let view = view.read(cx);
                     (
@@ -375,7 +378,7 @@ impl Render for TerminalView {
                 }
                 menu.item(entry(
                     "menu.copy",
-                    Some("ctrl-shift-c"),
+                    keys(Action::Copy),
                     has_selection,
                     Box::new(|view, cx| {
                         view.copy_selection_to_clipboard(cx);
@@ -383,7 +386,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.paste",
-                    Some("ctrl-shift-v"),
+                    keys(Action::Paste),
                     can_paste,
                     Box::new(|view, cx| {
                         view.paste_from_clipboard(cx);
@@ -391,7 +394,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.select_all",
-                    Some("ctrl-shift-a"),
+                    keys(Action::SelectAll),
                     true,
                     Box::new(|view, cx| {
                         if view.select_all() {
@@ -401,7 +404,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.select_none",
-                    Some("ctrl-shift-d"),
+                    keys(Action::SelectNone),
                     has_selection,
                     Box::new(|view, cx| {
                         if view.clear_selection() {
@@ -420,7 +423,7 @@ type MenuAction = Box<dyn Fn(&mut TerminalView, &mut Context<TerminalView>)>;
 fn menu_entry(
     view: &Entity<TerminalView>,
     label: &'static str,
-    keys: Option<&'static str>,
+    keys: Option<Keystroke>,
     enabled: bool,
     action: MenuAction,
 ) -> PopupMenuItem {
@@ -432,10 +435,7 @@ fn menu_entry(
             .items_center()
             .justify_between()
             .child(crate::i18n::tr(label))
-            .children(
-                keys.and_then(|keys| Keystroke::parse(keys).ok())
-                    .map(Kbd::new),
-            )
+            .children(keys.clone().map(Kbd::new))
     })
     .on_click(move |_, _, cx| view.update(cx, |view, cx| action(view, cx)))
     .disabled(!enabled)

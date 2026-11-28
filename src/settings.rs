@@ -1,5 +1,7 @@
 use crate::colors::{palette_for, rgba_hex};
+use crate::custom_themes::{self, CustomRef};
 use crate::i18n::tr;
+use crate::keybinds::{self, Keybinds};
 use crate::terminal::DEFAULT_FONT_SIZE;
 use crate::theme::ThemeChoice;
 use gpui_kit::component::group_box::GroupBoxVariant;
@@ -18,7 +20,7 @@ use gpui_kit::{
     TextSystem, Window,
 };
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::OnceLock};
 
 pub const DEFAULT_FONT_FAMILY: &str = "Adwaita Mono";
 /// GPUI's name for the desktop's interface font.
@@ -85,6 +87,16 @@ pub struct AppSettings {
     /// Zed's terminal, which also spares colors a program picked exactly (true
     /// color, 256-color 16..) and box-drawing/Powerline characters; not yet here.
     pub minimum_contrast: f32,
+    pub zen_mode: bool,
+    pub window_decorations: DecorationsSetting,
+    pub keybinds: Keybinds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecorationsSetting {
+    Auto,
+    Client,
 }
 
 impl Default for AppSettings {
@@ -119,6 +131,9 @@ impl Default for AppSettings {
             border_width: 1.0,
             window_radius: 0.0,
             minimum_contrast: 45.0,
+            zen_mode: false,
+            window_decorations: DecorationsSetting::Auto,
+            keybinds: Keybinds::new(),
         }
     }
 }
@@ -140,6 +155,7 @@ impl AppSettings {
 
     /// Clamp values (e.g. from a hand-edited file) to what the UI allows.
     pub fn sanitized(mut self) -> Self {
+        keybinds::warn_invalid(&self.keybinds);
         let clamp =
             |v: f64, (min, max): (f64, f64)| if v.is_nan() { min } else { v.clamp(min, max) };
         self.font_size = clamp(self.font_size as f64, FONT_SIZE_RANGE) as f32;
@@ -348,6 +364,55 @@ const LIGHT_THEMES: Choices<ThemeChoice> = &[
         Label::Name("Kanagawa Lotus"),
     ),
 ];
+
+const DECORATIONS: Choices<DecorationsSetting> = &[
+    (DecorationsSetting::Auto, "auto", Label::Key("choice.auto")),
+    (
+        DecorationsSetting::Client,
+        "client",
+        Label::Key("choice.client_decorations"),
+    ),
+];
+
+fn dark_theme_choices() -> Choices<ThemeChoice> {
+    static CHOICES: OnceLock<Vec<(ThemeChoice, &'static str, Label)>> = OnceLock::new();
+    CHOICES.get_or_init(|| with_custom_themes(DARK_THEMES, true))
+}
+
+fn light_theme_choices() -> Choices<ThemeChoice> {
+    static CHOICES: OnceLock<Vec<(ThemeChoice, &'static str, Label)>> = OnceLock::new();
+    CHOICES.get_or_init(|| with_custom_themes(LIGHT_THEMES, false))
+}
+
+fn with_custom_themes(
+    builtin: Choices<ThemeChoice>,
+    dark: bool,
+) -> Vec<(ThemeChoice, &'static str, Label)> {
+    let custom = custom_themes::all()
+        .iter()
+        .filter(|theme| theme.dark == dark)
+        .filter(|theme| {
+            let taken = DARK_THEMES
+                .iter()
+                .chain(LIGHT_THEMES)
+                .any(|(_, key, _)| *key == theme.name);
+            if taken {
+                eprintln!(
+                    "zzy: theme {} has a built-in theme's name, rename it",
+                    theme.name
+                );
+            }
+            !taken
+        })
+        .map(|theme| {
+            (
+                ThemeChoice::Custom(CustomRef(theme)),
+                theme.name.as_str(),
+                Label::Name(theme.name.as_str()),
+            )
+        });
+    builtin.iter().copied().chain(custom).collect()
+}
 
 const APPEARANCES: Choices<Appearance> = &[
     (
@@ -1029,6 +1094,7 @@ impl Render for SettingsView {
             |s| s.tabs_in_title_bar,
             |s, v| s.tabs_in_title_bar = v,
         );
+        let zen_mode = switch(&view, |s| s.zen_mode, |s, v| s.zen_mode = v);
         let command = text(&view, |s| s.command.clone(), |s, v| s.command = v);
         let login_shell = switch(&view, |s| s.login_shell, |s, v| s.login_shell = v);
         let scrollback = number(
@@ -1083,7 +1149,7 @@ impl Render for SettingsView {
                             .title(tr("settings.dark_theme"))
                             .item(theme_cards(
                                 &view,
-                                DARK_THEMES,
+                                dark_theme_choices(),
                                 |s| s.dark_theme,
                                 |s, v| s.dark_theme = v,
                             )),
@@ -1093,7 +1159,7 @@ impl Render for SettingsView {
                             .title(tr("settings.light_theme"))
                             .item(theme_cards(
                                 &view,
-                                LIGHT_THEMES,
+                                light_theme_choices(),
                                 |s| s.light_theme,
                                 |s, v| s.light_theme = v,
                             )),
@@ -1110,6 +1176,16 @@ impl Render for SettingsView {
                         SettingGroup::new()
                             .title(tr("settings.group.layout"))
                             .items(vec![
+                                SettingItem::new(tr("settings.zen_mode"), zen_mode),
+                                SettingItem::new(
+                                    tr("settings.window_decorations"),
+                                    dropdown(
+                                        &view,
+                                        DECORATIONS,
+                                        |s| s.window_decorations,
+                                        |s, v| s.window_decorations = v,
+                                    ),
+                                ),
                                 SettingItem::new(tr("settings.padding"), padding),
                                 SettingItem::new(tr("settings.line_height"), line_height),
                                 SettingItem::new(

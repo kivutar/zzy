@@ -2216,9 +2216,14 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         match state.surface_state.decoration().as_ref() {
             Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                state.decorations = decorations;
-                update_window(state);
+                if matches!(decorations, WindowDecorations::Server) {
+                    decoration.unset_mode();
+                    drop(state);
+                } else {
+                    decoration.set_mode(decorations.to_xdg());
+                    state.decorations = decorations;
+                    update_window(state);
+                }
             }
             None => {
                 if matches!(decorations, WindowDecorations::Server) {

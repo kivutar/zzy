@@ -1,4 +1,5 @@
 use super::{CellPosition, TerminalView};
+use crate::keybinds::{self, Action};
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point as AlacPoint, Side},
@@ -18,16 +19,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
-        // Zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (Ptyxis, GNOME Console, WT).
-        if keystroke.modifiers.control && !keystroke.modifiers.alt {
-            let steps = match keystroke.key.as_str() {
-                "=" | "+" => Some(1.0),
-                "-" => Some(-1.0),
-                "0" => Some(0.0),
-                _ => None,
-            };
-            if let Some(steps) = steps {
-                self.zoom(steps, window, cx);
+        if let Some(action) = keybinds::lookup(&self.settings.keybinds, keystroke) {
+            if self.run_action(action, window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -55,36 +48,6 @@ impl TerminalView {
             }
         }
 
-        if keystroke.modifiers.control && keystroke.modifiers.shift {
-            let handled = match keystroke.key.to_ascii_lowercase().as_str() {
-                "c" => {
-                    self.copy_selection_to_clipboard(cx);
-                    true
-                }
-                "v" => {
-                    self.paste_from_clipboard(cx);
-                    true
-                }
-                "a" => {
-                    if self.select_all() {
-                        cx.notify();
-                    }
-                    true
-                }
-                "d" => {
-                    if self.clear_selection() {
-                        cx.notify();
-                    }
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                cx.stop_propagation();
-                return;
-            }
-        }
-
         // Prevent focus traversal (Root binds Tab/Shift-Tab) so Tab can flow to the PTY.
         if event.keystroke.key == "tab" {
             cx.stop_propagation();
@@ -92,10 +55,43 @@ impl TerminalView {
 
         let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = keystroke_to_bytes(keystroke, app_cursor) {
-            self.cursor_visible = true;
-            self.scroll_to_bottom_for_input(cx);
-            self.write_bytes(&bytes);
+            self.send_input(&bytes, cx);
         }
+    }
+
+    fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.cursor_visible = true;
+        self.scroll_to_bottom_for_input(cx);
+        self.write_bytes(bytes);
+    }
+
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::Copy => {
+                self.copy_selection_to_clipboard(cx);
+            }
+            Action::Paste => {
+                self.paste_from_clipboard(cx);
+            }
+            Action::SelectAll => {
+                if self.select_all() {
+                    cx.notify();
+                }
+            }
+            Action::SelectNone => {
+                if self.clear_selection() {
+                    cx.notify();
+                }
+            }
+            Action::ZoomIn => self.zoom(1.0, window, cx),
+            Action::ZoomOut => self.zoom(-1.0, window, cx),
+            Action::ZoomReset => self.zoom(0.0, window, cx),
+            Action::Text(bytes) => self.send_input(&bytes, cx),
+            Action::NewTab | Action::CloseTab | Action::Settings | Action::Fullscreen => {
+                return false;
+            }
+        }
+        true
     }
 
     /// Left button: start a selection (click: characters, double click: word,
