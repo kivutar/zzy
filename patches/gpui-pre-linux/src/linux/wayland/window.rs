@@ -100,6 +100,42 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+fn prefer_vulkan(
+    gpu_context: &gpui_wgpu::GpuContext,
+    window: &RawWindow,
+    config: &WgpuSurfaceConfig,
+    compositor_gpu: Option<CompositorGpuHint>,
+) {
+    if gpu_context.borrow().is_some() {
+        return;
+    }
+    let Ok(handle) = rwh::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: Some(Box::new(*window)),
+    });
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: None,
+        raw_window_handle: handle.as_raw(),
+    };
+    let Ok(surface) = (unsafe { instance.create_surface_unsafe(target) }) else {
+        return;
+    };
+    if let Ok(context) = gpui_wgpu::WgpuContext::new_rejecting_software(
+        instance,
+        &surface,
+        config,
+        compositor_gpu,
+    ) {
+        *gpu_context.borrow_mut() = Some(context);
+    }
+}
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -587,6 +623,7 @@ impl WaylandWindowState {
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
+            prefer_vulkan(&gpu_context, &raw_window, &config, compositor_gpu);
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
@@ -2216,9 +2253,14 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         match state.surface_state.decoration().as_ref() {
             Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                state.decorations = decorations;
-                update_window(state);
+                if matches!(decorations, WindowDecorations::Server) {
+                    decoration.unset_mode();
+                    drop(state);
+                } else {
+                    decoration.set_mode(decorations.to_xdg());
+                    state.decorations = decorations;
+                    update_window(state);
+                }
             }
             None => {
                 if matches!(decorations, WindowDecorations::Server) {

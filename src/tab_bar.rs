@@ -124,7 +124,7 @@ impl Zzy {
                             }
                         })
                         // In the title bar, "+" sits with the title bar buttons.
-                        .when(!in_title_bar, |this| {
+                        .when(!in_title_bar && !self.settings.zen_mode, |this| {
                             let view = view.clone();
                             this.suffix(
                                 Button::new("add-tab")
@@ -226,6 +226,17 @@ impl Zzy {
                                     this.on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default()
                                     })
+                                })
+                                .on_mouse_down(MouseButton::Middle, {
+                                    let view = view.clone();
+                                    move |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        view.update(cx, |zzy, cx| {
+                                            zzy.close_tab(index, cx);
+                                            zzy.focus_selected(window, cx);
+                                        });
+                                    }
                                 })
                                 // Drag to reorder: the dropped tab takes this tab's place.
                                 .on_drag(dragged, |dragged, _, _, cx| {

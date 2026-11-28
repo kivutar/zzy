@@ -1,4 +1,5 @@
 use super::{CellPosition, TerminalView};
+use crate::keybinds::{self, Action};
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point as AlacPoint, Side},
@@ -9,6 +10,7 @@ use gpui_kit::{
     ClipboardItem, Context, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
 };
+use std::time::Duration;
 
 impl TerminalView {
     pub(crate) fn handle_key_down(
@@ -18,16 +20,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
-        // Zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (Ptyxis, GNOME Console, WT).
-        if keystroke.modifiers.control && !keystroke.modifiers.alt {
-            let steps = match keystroke.key.as_str() {
-                "=" | "+" => Some(1.0),
-                "-" => Some(-1.0),
-                "0" => Some(0.0),
-                _ => None,
-            };
-            if let Some(steps) = steps {
-                self.zoom(steps, window, cx);
+        if let Some(action) = keybinds::lookup(&self.settings.keybinds, keystroke) {
+            if self.run_action(action, window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -55,36 +49,6 @@ impl TerminalView {
             }
         }
 
-        if keystroke.modifiers.control && keystroke.modifiers.shift {
-            let handled = match keystroke.key.to_ascii_lowercase().as_str() {
-                "c" => {
-                    self.copy_selection_to_clipboard(cx);
-                    true
-                }
-                "v" => {
-                    self.paste_from_clipboard(cx);
-                    true
-                }
-                "a" => {
-                    if self.select_all() {
-                        cx.notify();
-                    }
-                    true
-                }
-                "d" => {
-                    if self.clear_selection() {
-                        cx.notify();
-                    }
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                cx.stop_propagation();
-                return;
-            }
-        }
-
         // Prevent focus traversal (Root binds Tab/Shift-Tab) so Tab can flow to the PTY.
         if event.keystroke.key == "tab" {
             cx.stop_propagation();
@@ -92,10 +56,43 @@ impl TerminalView {
 
         let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = keystroke_to_bytes(keystroke, app_cursor) {
-            self.cursor_visible = true;
-            self.scroll_to_bottom_for_input(cx);
-            self.write_bytes(&bytes);
+            self.send_input(&bytes, cx);
         }
+    }
+
+    fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.cursor_visible = true;
+        self.scroll_to_bottom_for_input(cx);
+        self.write_bytes(bytes);
+    }
+
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match action {
+            Action::Copy => {
+                self.copy_selection_to_clipboard(cx);
+            }
+            Action::Paste => {
+                self.paste_from_clipboard(cx);
+            }
+            Action::SelectAll => {
+                if self.select_all() {
+                    cx.notify();
+                }
+            }
+            Action::SelectNone => {
+                if self.clear_selection() {
+                    cx.notify();
+                }
+            }
+            Action::ZoomIn => self.zoom(1.0, window, cx),
+            Action::ZoomOut => self.zoom(-1.0, window, cx),
+            Action::ZoomReset => self.zoom(0.0, window, cx),
+            Action::Text(bytes) => self.send_input(&bytes, cx),
+            Action::NewTab | Action::CloseTab | Action::Settings | Action::Fullscreen => {
+                return false;
+            }
+        }
+        true
     }
 
     /// Left button: start a selection (click: characters, double click: word,
@@ -130,28 +127,88 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
-    pub(crate) fn handle_mouse_move(
+    pub(crate) fn handle_drag_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mouse_button_down.is_some() {
+            self.report_mouse_move(event, window, cx);
+        }
         if !self.is_selecting {
             return;
         }
         // The button was released outside the terminal (over the tab bar or
         // outside the window), where its mouse up never reached us.
         if event.pressed_button != Some(MouseButton::Left) {
-            self.is_selecting = false;
+            self.stop_selecting();
             return;
         }
-        if let Some((point, side)) = self.grid_point(event.position) {
+        self.drag_position = Some(event.position);
+        self.extend_selection(event.position, cx);
+        if self.autoscroll_step() != 0 {
+            self.start_autoscroll(cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn extend_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some((point, side)) = self.grid_point(position) {
             if let Some(selection) = self.term.lock().selection.as_mut() {
                 selection.update(point, side);
                 cx.notify();
             }
         }
-        cx.stop_propagation();
+    }
+
+    fn autoscroll_step(&self) -> i32 {
+        match (self.drag_position, self.last_bounds) {
+            (Some(position), Some(bounds)) => autoscroll_lines(
+                position.y.into(),
+                bounds.top().into(),
+                bounds.bottom().into(),
+                self.cell_height,
+            ),
+            _ => 0,
+        }
+    }
+
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.is_some() {
+            return;
+        }
+        self.autoscroll = Some(cx.spawn(async move |view, cx| loop {
+            cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
+            let again = view.update(cx, |view, cx| {
+                let lines = view.autoscroll_step();
+                let position = view.drag_position.filter(|_| lines != 0);
+                let Some(position) = position else {
+                    view.autoscroll = None;
+                    return false;
+                };
+                view.scroll(Scroll::Delta(lines), cx);
+                view.extend_selection(position, cx);
+                true
+            });
+            if !again.unwrap_or(false) {
+                break;
+            }
+        }));
+    }
+
+    pub(crate) fn handle_pointer_lost(&mut self) {
+        let wayland =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+        if wayland {
+            self.stop_selecting();
+        }
+    }
+
+    fn stop_selecting(&mut self) {
+        self.is_selecting = false;
+        self.drag_position = None;
+        self.autoscroll = None;
     }
 
     pub(crate) fn handle_mouse_up(
@@ -160,10 +217,10 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Left {
+        if event.button != MouseButton::Left || !self.is_selecting {
             return;
         }
-        self.is_selecting = false;
+        self.stop_selecting();
         // A plain click (no drag) leaves an empty selection: drop it.
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -250,7 +307,7 @@ impl TerminalView {
     }
 
     pub(crate) fn clear_selection(&mut self) -> bool {
-        self.is_selecting = false;
+        self.stop_selecting();
         self.term.lock().selection.take().is_some()
     }
 
@@ -270,6 +327,23 @@ impl TerminalView {
         term.selection = Some(selection);
         true
     }
+}
+
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_AUTOSCROLL_LINES: f32 = 5.0;
+
+fn autoscroll_lines(y: f32, top: f32, bottom: f32, cell_height: f32) -> i32 {
+    let distance = if y < top {
+        top - y
+    } else if y > bottom {
+        bottom - y
+    } else {
+        return 0;
+    };
+    let lines = (distance.abs() / cell_height.max(1.0))
+        .ceil()
+        .min(MAX_AUTOSCROLL_LINES);
+    lines.copysign(distance) as i32
 }
 
 /// Columns of grid line `line` covered by `range`, inclusive.
@@ -487,6 +561,16 @@ mod tests {
         // Two more lines push "5" up into the history; the selection follows it.
         parser.advance(&mut term, b"7\r\n8\r\n");
         assert_eq!(term.selection_to_string().unwrap().trim(), "5");
+    }
+
+    #[test]
+    fn dragging_past_an_edge_scrolls_toward_it() {
+        let lines = |y| super::autoscroll_lines(y, 100.0, 500.0, 20.0);
+        assert_eq!(lines(300.0), 0);
+        assert_eq!(lines(99.0), 1);
+        assert_eq!(lines(40.0), 3);
+        assert_eq!(lines(501.0), -1);
+        assert_eq!(lines(5000.0), -5);
     }
 
     #[test]

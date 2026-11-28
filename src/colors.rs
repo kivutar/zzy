@@ -134,7 +134,8 @@ impl Palette {
             return (bg, bg);
         }
         // Dim text is meant to be faint.
-        if self.min_contrast > 0.0 && !cell.flags.contains(Flags::DIM) {
+        let graphic = matches!(cell.c, '\u{2500}'..='\u{25a0}' | '\u{e0b0}'..='\u{e0d7}');
+        if self.min_contrast > 0.0 && !graphic && !cell.flags.contains(Flags::DIM) {
             fg = *self
                 .contrast_cache
                 .borrow_mut()
@@ -719,6 +720,7 @@ pub(crate) fn palette_for(theme: crate::theme::ThemeChoice) -> &'static ThemeOve
         SolarizedLight => &SOLARIZED_LIGHT,
         KanagawaWave => &KANAGAWA_WAVE,
         KanagawaLotus => &KANAGAWA_LOTUS,
+        Custom(theme) => &theme.0.palette,
     }
 }
 
@@ -732,6 +734,22 @@ pub(crate) fn theme_foreground(theme: crate::theme::ThemeChoice) -> Rgba {
 
 pub(crate) fn theme_border(theme: crate::theme::ThemeChoice) -> Rgba {
     rgba_hex(palette_for(theme).border)
+}
+
+const SELECTION_ALPHA: f32 = 0.25;
+
+pub(crate) fn theme_selection(theme: crate::theme::ThemeChoice) -> (Rgba, Option<Rgba>) {
+    let (background, text) = match theme {
+        crate::theme::ThemeChoice::Custom(custom) => {
+            (custom.0.selection_background, custom.0.selection_text)
+        }
+        _ => (None, None),
+    };
+    let background = background.map(rgba_hex).unwrap_or_else(|| Rgba {
+        a: SELECTION_ALPHA,
+        ..theme_foreground(theme)
+    });
+    (background, text.map(rgba_hex))
 }
 
 #[cfg(test)]
