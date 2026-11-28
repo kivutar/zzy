@@ -3,7 +3,9 @@
 
 mod colors;
 mod config;
+mod custom_themes;
 mod i18n;
+mod keybinds;
 mod settings;
 mod tab_bar;
 mod terminal;
@@ -16,7 +18,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use settings::{AppSettings, NewTabDirectory, SettingsView};
+use keybinds::Action;
+use settings::{AppSettings, DecorationsSetting, NewTabDirectory, SettingsView};
 use terminal::{TerminalBell, TerminalExited, TerminalView};
 use theme::ThemeChoice;
 
@@ -88,27 +91,24 @@ impl Zzy {
 
         let view = cx.entity().downgrade();
         zzy.keystroke_sub = Some(cx.intercept_keystrokes(move |event, window, cx| {
-            let modifiers = &event.keystroke.modifiers;
-            let key = &event.keystroke.key;
-
-            if key.eq_ignore_ascii_case("f11")
-                && !modifiers.control
-                && !modifiers.alt
-                && !modifiers.shift
-                && !modifiers.platform
-            {
-                window.toggle_fullscreen();
-                cx.stop_propagation();
+            let Some(view) = view.upgrade() else {
                 return;
-            }
-
-            if modifiers.control && modifiers.shift && key.eq_ignore_ascii_case("t") {
-                if let Some(view) = view.upgrade() {
-                    view.update(cx, |zzy, cx| {
-                        zzy.add_terminal_tab(window, cx);
-                        zzy.focus_selected(window, cx);
-                    });
+            };
+            let handled = view.update(cx, |zzy, cx| {
+                match keybinds::lookup(&zzy.settings.keybinds, &event.keystroke) {
+                    Some(Action::NewTab) => zzy.add_terminal_tab(window, cx),
+                    Some(Action::CloseTab) => zzy.close_tab(zzy.selected_index, cx),
+                    Some(Action::Settings) => zzy.ensure_settings_tab(window, cx),
+                    Some(Action::Fullscreen) => {
+                        window.toggle_fullscreen();
+                        return true;
+                    }
+                    _ => return false,
                 }
+                zzy.focus_selected(window, cx);
+                true
+            });
+            if handled {
                 cx.stop_propagation();
             }
         }));
@@ -209,9 +209,13 @@ impl Zzy {
             || settings.background_opacity != self.settings.background_opacity
             || settings.ui_font_family != self.settings.ui_font_family
             || settings.ui_font_size != self.settings.ui_font_size
-            || settings.window_radius != self.settings.window_radius;
+            || settings.window_radius != self.settings.window_radius
+            || settings.zen_mode != self.settings.zen_mode;
         if theme_changed {
             apply_app_theme(settings.theme(self.system_dark), &settings, cx);
+        }
+        if settings.window_decorations != self.settings.window_decorations {
+            window.request_decorations(requested_decorations(&settings));
         }
         if settings.language != self.settings.language {
             i18n::apply(settings.language);
@@ -378,7 +382,12 @@ impl Render for Zzy {
         // The window background (painted once by Root) shows through
         // the title bar, tabs and terminal so translucency is uniform.
         let title_bar = TitleBar::new().bg(transparent_black());
-        let header = if in_title_bar {
+        let header = if self.settings.zen_mode {
+            let show_tabs = self.tabs.len() > 1;
+            v_flex()
+                .w_full()
+                .when(show_tabs, |this| this.child(self.render_tab_bar(None, cx)))
+        } else if in_title_bar {
             // The tabs' own line (with its gap under the active tab) replaces the
             // title bar's border, spanning the whole bar: its edges are recorded
             // here during prepaint, before the line paints.
@@ -538,12 +547,17 @@ fn apply_app_theme(choice: ThemeChoice, settings: &AppSettings, cx: &mut App) {
         theme.title_bar_border = border;
         theme.window_border = border;
         theme.table_row_border = border;
+        theme.selection = fg.opacity(0.25);
         theme.mono_font_family = settings::DEFAULT_FONT_FAMILY.into();
         // gpui-kit sizes its controls in rems of `font_size`: it scales them too.
         theme.font_family = settings.ui_font_family.clone();
         theme.font_size = px(settings.ui_font_size);
         // Rounds the window's free corners (gpui-kit squares tiled ones).
-        theme.window_radius = px(settings.window_radius);
+        theme.window_radius = px(if settings.zen_mode {
+            0.0
+        } else {
+            settings.window_radius
+        });
     });
 }
 
@@ -590,6 +604,9 @@ fn edge_frames(window: &Window) -> Edges<EdgeFrame> {
 /// that every edge shows `border_width` in all: the rest of it inside
 /// gpui-kit's 1px line, or all of it on bare edges when asked to.
 fn border_widths(settings: &AppSettings, window: &Window) -> Edges<Pixels> {
+    if settings.zen_mode {
+        return Edges::all(px(0.));
+    }
     let frames = edge_frames(window);
     let width = |frame| px(border_width(settings, frame));
     Edges {
@@ -674,9 +691,37 @@ fn background_appearance(settings: &AppSettings) -> WindowBackgroundAppearance {
     }
 }
 
+fn requested_decorations(settings: &AppSettings) -> WindowDecorations {
+    let follow = settings.window_decorations == DecorationsSetting::Auto
+        && cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+    if follow {
+        WindowDecorations::Server
+    } else {
+        WindowDecorations::Client
+    }
+}
+
 rust_i18n::i18n!("locales", fallback = "en");
 
+const LINEAR_TEXT_BLENDING: [(&str, &str); 2] = [
+    ("ZED_FONTS_GAMMA", "1.0"),
+    ("ZED_FONTS_GRAYSCALE_ENHANCED_CONTRAST", "0"),
+];
+
+fn use_linear_text_blending() -> Vec<&'static str> {
+    LINEAR_TEXT_BLENDING
+        .into_iter()
+        .filter(|(name, _)| std::env::var_os(name).is_none())
+        .map(|(name, value)| {
+            std::env::set_var(name, value);
+            name
+        })
+        .collect()
+}
+
 fn main() {
+    let text_blending = use_linear_text_blending();
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
 
     app.run(move |cx| {
@@ -701,7 +746,7 @@ fn main() {
                 ..TitleBar::title_bar_options()
             }),
             app_id: Some("zzy".into()),
-            window_decorations: Some(WindowDecorations::Client),
+            window_decorations: Some(requested_decorations(&settings)),
             window_background: background_appearance(&settings),
             window_bounds: Some(if window_state.maximized {
                 WindowBounds::Maximized(restore_bounds)
@@ -713,6 +758,9 @@ fn main() {
 
         cx.spawn(async move |cx| {
             cx.open_window(window_options, |window, cx| {
+                for name in text_blending {
+                    std::env::remove_var(name);
+                }
                 let view = cx.new(|cx| Zzy::new(settings, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })?;

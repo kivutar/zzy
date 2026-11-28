@@ -124,7 +124,7 @@ impl Zzy {
                             }
                         })
                         // In the title bar, "+" sits with the title bar buttons.
-                        .when(!in_title_bar, |this| {
+                        .when(!in_title_bar && !self.settings.zen_mode, |this| {
                             let view = view.clone();
                             this.suffix(
                                 Button::new("add-tab")

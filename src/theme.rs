@@ -1,3 +1,5 @@
+use crate::custom_themes::CustomRef;
+
 /// A color theme. Light and dark variants of a family (e.g. Rosé Pine and
 /// Rosé Pine Dawn) are separate themes, picked by the Dark Theme and Light
 /// Theme settings.
@@ -23,10 +25,15 @@ pub enum ThemeChoice {
     SolarizedLight,
     KanagawaWave,
     KanagawaLotus,
+    #[serde(untagged)]
+    Custom(CustomRef),
 }
 
 impl ThemeChoice {
     pub fn is_dark(self) -> bool {
+        if let Self::Custom(theme) = self {
+            return theme.0.dark;
+        }
         matches!(
             self,
             Self::RosePine

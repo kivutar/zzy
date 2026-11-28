@@ -1,8 +1,10 @@
 use super::hyperlink::openable_url;
 use super::{
-    input::selection_columns, viewport_start, BufferSnapshot, TerminalEventProxy, TerminalView,
+    glyphs, input::selection_columns, viewport_start, BufferSnapshot, RunKind, TerminalEventProxy,
+    TerminalView,
 };
-use crate::colors::{palette_for, Palette};
+use crate::colors::{palette_for, theme_selection, Palette};
+use crate::keybinds::{self, Action};
 use crate::settings::ScrollbarVisibility;
 use crate::theme::ThemeChoice;
 use alacritty_terminal::{
@@ -20,8 +22,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, px, relative, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    Keystroke, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    canvas, div, fill, font, point, px, relative, size, Bounds, Context, DispatchPhase, Entity,
+    FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, TextAlign, TextRun, UnderlineStyle,
+    Window,
 };
 
 pub const DEFAULT_COLS: usize = 80;
@@ -29,6 +34,9 @@ pub const DEFAULT_ROWS: usize = 24;
 pub const DEFAULT_CELL_WIDTH: f32 = 8.0;
 pub const DEFAULT_CELL_HEIGHT: f32 = 24.0;
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
+
+const FIRST_UNGROUPED: char = '\u{0500}';
+const CONTEXTUAL_SCRIPTS: std::ops::RangeInclusive<char> = '\u{0590}'..='\u{0dff}';
 
 /// Cell attributes drawn as text styles; the others only affect colors.
 const TEXT_STYLE: Flags = Flags::BOLD
@@ -86,10 +94,21 @@ impl TerminalView {
                     });
                 }
 
+                let kind = if glyphs::is_builtin(cell.c) {
+                    RunKind::Builtin
+                } else if wide
+                    || (cell.c >= FIRST_UNGROUPED && !CONTEXTUAL_SCRIPTS.contains(&cell.c))
+                {
+                    RunKind::Single
+                } else {
+                    RunKind::Text
+                };
+
                 // Extend the current run when the style matches; wide characters
                 // always get a run of their own, exactly two cells wide.
                 let extends = runs.last().is_some_and(|run| {
-                    !wide
+                    kind != RunKind::Single
+                        && run.kind == kind
                         && run.cells == run.text.chars().count()
                         && run.fg == fg
                         && run.bg == bg
@@ -105,6 +124,7 @@ impl TerminalView {
                         bg,
                         is_cursor,
                         style,
+                        kind,
                     });
                 }
                 let run = runs.last_mut().expect("a run was just ensured");
@@ -171,6 +191,9 @@ impl Render for TerminalView {
         let cursor_position = buffer.cursor_position.filter(|_| self.cursor_visible);
         let cell_height = self.cell_height;
         let view = cx.entity();
+        let (selection_background, selection_text) = theme_selection(self.theme);
+        let selection_background = Hsla::from(selection_background);
+        let selection_text = selection_text.map(Hsla::from);
 
         let mut lines_view = v_flex()
             .id("terminal-lines")
@@ -186,67 +209,135 @@ impl Render for TerminalView {
                 .w_full()
                 .h(px(cell_height));
 
-            // Painted first so it sits behind the text. Cells using the default
-            // background don't paint one (the container already does), so the
-            // highlight shows through them.
             // Selections are in alacritty grid lines (negative = scrollback).
             let grid_line = Line(line as i32 - history as i32);
-            if let Some((left, width)) = selection.as_ref().and_then(|range| {
-                selection_columns(range, grid_line, buffer.columns).map(|(start, end)| {
-                    (
-                        start as f32 * self.cell_width,
-                        (end - start + 1) as f32 * self.cell_width,
-                    )
+            let selected = selection
+                .as_ref()
+                .and_then(|range| selection_columns(range, grid_line, buffer.columns));
+            let selected_text = |column: usize| {
+                selection_text.filter(|_| {
+                    selected.is_some_and(|(start, end)| (start..=end).contains(&column))
                 })
-            }) {
-                line_row = line_row.child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top_0()
-                        .h(px(cell_height))
-                        .w(px(width))
-                        .bg(cx.theme().selection),
-                );
-            }
+            };
+            let mut cursor_background = None;
 
             // Each run is placed at its column with its exact width, so the text
             // stays on the cell grid that selection, cursor and mouse use.
-            line_row = line_row.children(segments.into_iter().map(|seg| {
-                let (fg, bg) = if seg.is_cursor && block_cursor && self.cursor_visible {
+            let mut row = RowPaint::default();
+            let room_after: Vec<bool> = (0..segments.len())
+                .map(|i| {
+                    segments
+                        .get(i + 1)
+                        .is_none_or(|next| next.text.starts_with(' '))
+                })
+                .collect();
+            for (seg, room) in segments.into_iter().zip(room_after) {
+                let under_block_cursor = seg.is_cursor && block_cursor && self.cursor_visible;
+                let (fg, bg) = if under_block_cursor {
                     (palette.cursor_color(), palette.cursor_bg())
                 } else {
                     (seg.fg, seg.bg)
                 };
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(seg.column as f32 * self.cell_width))
-                    .w(px(seg.cells as f32 * self.cell_width))
-                    .h(px(cell_height))
-                    .when(
-                        seg.style.contains(Flags::BOLD) && self.settings.bold_text.bold_font(),
-                        |this| this.font_weight(FontWeight::BOLD),
-                    )
-                    .when(seg.style.contains(Flags::ITALIC), |this| this.italic())
-                    .when(seg.style.intersects(Flags::ALL_UNDERLINES), |this| {
-                        this.underline()
-                    })
-                    .when(seg.style.contains(Flags::STRIKEOUT), |this| {
-                        this.line_through()
-                    })
-                    .text_color(fg)
-                    .when(bg != palette.default_bg, |this| this.bg(bg))
-                    .child(seg.text)
-            }));
+                let color = Hsla::from(fg);
+                if bg != palette.default_bg {
+                    let background = (seg.column, seg.cells, Hsla::from(bg));
+                    row.backgrounds.push(background);
+                    if under_block_cursor {
+                        cursor_background = Some(background);
+                    }
+                }
+                let selected_text =
+                    |column: usize| selected_text(column).filter(|_| !under_block_cursor);
+                let mut text = seg.text;
+                if seg.kind == RunKind::Builtin {
+                    row.builtins.extend(text.chars().enumerate().map(|(i, c)| {
+                        let column = seg.column + i;
+                        (column, c, selected_text(column).unwrap_or(color))
+                    }));
+                    text = " ".repeat(seg.cells);
+                }
+                let decorated = seg
+                    .style
+                    .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+                if !decorated && text.chars().all(|c| c == ' ') {
+                    continue;
+                }
+                let font_size = (seg.kind == RunKind::Single && !room)
+                    .then(|| self.fitting_font_size(&text, seg.cells, window))
+                    .flatten()
+                    .unwrap_or(self.font_size);
+                let mut run_font = font(self.settings.font_family.clone());
+                run_font.features = FontFeatures::disable_ligatures();
+                if seg.style.contains(Flags::BOLD) && self.settings.bold_text.bold_font() {
+                    run_font.weight = FontWeight::BOLD;
+                }
+                if seg.style.contains(Flags::ITALIC) {
+                    run_font.style = FontStyle::Italic;
+                }
+                let run = TextRun {
+                    len: text.len(),
+                    font: run_font,
+                    color,
+                    background_color: None,
+                    underline: seg.style.intersects(Flags::ALL_UNDERLINES).then(|| {
+                        UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(color),
+                            wavy: seg.style.contains(Flags::UNDERCURL),
+                        }
+                    }),
+                    strikethrough: seg.style.contains(Flags::STRIKEOUT).then(|| {
+                        StrikethroughStyle {
+                            thickness: px(1.),
+                            color: Some(color),
+                        }
+                    }),
+                };
+                let per_cell = seg.kind != RunKind::Single
+                    && !text.chars().any(|c| CONTEXTUAL_SCRIPTS.contains(&c));
+                let pieces = if per_cell {
+                    cell_clusters(&text, seg.cells)
+                } else {
+                    vec![text.as_str()]
+                };
+                for (offset, piece) in pieces.into_iter().enumerate() {
+                    if !decorated && piece == " " {
+                        continue;
+                    }
+                    let mut run = TextRun {
+                        len: piece.len(),
+                        ..run.clone()
+                    };
+                    if let Some(color) = selected_text(seg.column + offset) {
+                        run.color = color;
+                        if let Some(underline) = run.underline.as_mut() {
+                            underline.color = Some(color);
+                        }
+                        if let Some(strikethrough) = run.strikethrough.as_mut() {
+                            strikethrough.color = Some(color);
+                        }
+                    }
+                    let piece = SharedString::from(piece.to_string());
+                    row.texts.push((seg.column + offset, piece, font_size, run));
+                }
+            }
+            if let Some((start, end)) = selected {
+                row.backgrounds
+                    .push((start, end - start + 1, selection_background));
+                row.backgrounds.extend(cursor_background);
+            }
+            line_row = line_row.child(row.into_element(self.cell_width, cell_height));
 
             // Thin cursors are drawn on top of the glyphs.
             if let Some(pos) = cursor_position.filter(|pos| pos.line == line) {
                 let left = pos.column as f32 * self.cell_width;
                 let bar = match cursor_shape {
-                    ansi::CursorShape::Beam => {
-                        Some((left, 0.0, (self.cell_width * 0.15).max(2.0), cell_height))
-                    }
+                    ansi::CursorShape::Beam => Some((
+                        left,
+                        0.0,
+                        (self.cell_width * 0.12).round().max(1.0),
+                        cell_height,
+                    )),
                     ansi::CursorShape::Underline => {
                         let height = (cell_height * 0.15).clamp(1.0, 3.0);
                         Some((left, cell_height - height, self.cell_width, height))
@@ -294,9 +385,6 @@ impl Render for TerminalView {
             // Inside the container so mouse reporting runs before selection
             // and the context menu, which it suppresses while active.
             .on_any_mouse_down(cx.listener(Self::report_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::report_mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::report_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::report_mouse_up))
             .on_mouse_move(cx.listener(Self::report_mouse_move))
             .child(
                 canvas(
@@ -306,7 +394,10 @@ impl Render for TerminalView {
                             view.update(cx, |view, cx| view.record_bounds(bounds, cx));
                         }
                     },
-                    |_, _, _, _| {},
+                    {
+                        let view = view.clone();
+                        move |_, _, window, _| follow_drags(view, window)
+                    },
                 )
                 .absolute()
                 .size_full(),
@@ -322,8 +413,6 @@ impl Render for TerminalView {
             .focusable()
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .child(content)
             .children(self.render_scrollbar(cx))
             .children(self.render_link_preview(hovered_link.as_ref(), cx))
@@ -336,6 +425,8 @@ impl Render for TerminalView {
                 )
             })
             .context_menu(move |menu, _window, cx| {
+                let bindings = view.read(cx).settings.keybinds.clone();
+                let keys = |action: Action| keybinds::keys_for(&bindings, &action);
                 let (focus_handle, has_selection, link) = {
                     let view = view.read(cx);
                     (
@@ -375,7 +466,7 @@ impl Render for TerminalView {
                 }
                 menu.item(entry(
                     "menu.copy",
-                    Some("ctrl-shift-c"),
+                    keys(Action::Copy),
                     has_selection,
                     Box::new(|view, cx| {
                         view.copy_selection_to_clipboard(cx);
@@ -383,7 +474,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.paste",
-                    Some("ctrl-shift-v"),
+                    keys(Action::Paste),
                     can_paste,
                     Box::new(|view, cx| {
                         view.paste_from_clipboard(cx);
@@ -391,7 +482,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.select_all",
-                    Some("ctrl-shift-a"),
+                    keys(Action::SelectAll),
                     true,
                     Box::new(|view, cx| {
                         if view.select_all() {
@@ -401,7 +492,7 @@ impl Render for TerminalView {
                 ))
                 .item(entry(
                     "menu.select_none",
-                    Some("ctrl-shift-d"),
+                    keys(Action::SelectNone),
                     has_selection,
                     Box::new(|view, cx| {
                         if view.clear_selection() {
@@ -413,6 +504,86 @@ impl Render for TerminalView {
     }
 }
 
+fn follow_drags(view: Entity<TerminalView>, window: &mut Window) {
+    let moved = view.clone();
+    let exited = view.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            exited.update(cx, |view, _| view.handle_pointer_lost());
+        }
+    });
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture {
+            moved.update(cx, |view, cx| view.handle_drag_move(event, window, cx));
+        }
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture {
+            view.update(cx, |view, cx| {
+                view.report_mouse_up(event, window, cx);
+                view.handle_mouse_up(event, window, cx);
+            });
+        }
+    });
+}
+
+fn cell_clusters(text: &str, cells: usize) -> Vec<&str> {
+    let mut starts: Vec<usize> = text.char_indices().map(|(i, _)| i).take(cells).collect();
+    starts.push(text.len());
+    starts.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+}
+
+#[derive(Default)]
+struct RowPaint {
+    backgrounds: Vec<(usize, usize, Hsla)>,
+    texts: Vec<(usize, SharedString, f32, TextRun)>,
+    builtins: Vec<(usize, char, Hsla)>,
+}
+
+impl RowPaint {
+    fn into_element(self, cell_width: f32, cell_height: f32) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let at = |column: usize| {
+                    point(bounds.left() + px(column as f32 * cell_width), bounds.top())
+                };
+                for &(column, cells, color) in &self.backgrounds {
+                    let end = at(column + cells).x;
+                    window.paint_quad(fill(
+                        Bounds::from_corners(at(column), point(end, bounds.bottom())),
+                        color,
+                    ));
+                }
+                for (column, text, font_size, run) in self.texts {
+                    let line = window.text_system().shape_line(
+                        text,
+                        px(font_size),
+                        &[run],
+                        Some(px(cell_width)),
+                    );
+                    let _ = line.paint(
+                        at(column),
+                        px(cell_height),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                for &(column, c, color) in &self.builtins {
+                    let cell = Bounds::new(at(column), size(px(cell_width), px(cell_height)));
+                    glyphs::paint(c, cell, color, window);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
 type MenuAction = Box<dyn Fn(&mut TerminalView, &mut Context<TerminalView>)>;
 
 /// A context menu entry: its translated label, its shortcut if any, and
@@ -420,7 +591,7 @@ type MenuAction = Box<dyn Fn(&mut TerminalView, &mut Context<TerminalView>)>;
 fn menu_entry(
     view: &Entity<TerminalView>,
     label: &'static str,
-    keys: Option<&'static str>,
+    keys: Option<Keystroke>,
     enabled: bool,
     action: MenuAction,
 ) -> PopupMenuItem {
@@ -432,16 +603,31 @@ fn menu_entry(
             .items_center()
             .justify_between()
             .child(crate::i18n::tr(label))
-            .children(
-                keys.and_then(|keys| Keystroke::parse(keys).ok())
-                    .map(Kbd::new),
-            )
+            .children(keys.clone().map(Kbd::new))
     })
     .on_click(move |_, _, cx| view.update(cx, |view, cx| action(view, cx)))
     .disabled(!enabled)
 }
 
 impl TerminalView {
+    fn fitting_font_size(&self, text: &str, cells: usize, window: &Window) -> Option<f32> {
+        let text = SharedString::from(text.to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: font(self.settings.font_family.clone()),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text, px(self.font_size), &[run], None);
+        let width = f32::from(line.width);
+        let available = cells as f32 * self.cell_width;
+        (width > available * 1.05).then_some(self.font_size * available / width)
+    }
+
     /// Where the link under the pointer leads, at the bottom of the terminal
     /// like a browser's status bar, with how to open it. It moves to the
     /// right when the pointer is near the bottom left, so it never covers
@@ -538,6 +724,12 @@ mod tests {
     use alacritty_terminal::{term::Config, vte::ansi};
     use futures::channel::mpsc;
     use std::time::Instant;
+
+    #[test]
+    fn splits_runs_into_cells() {
+        assert_eq!(cell_clusters("abc", 3), ["a", "b", "c"]);
+        assert_eq!(cell_clusters("abe\u{301}", 3), ["a", "b", "e\u{301}"]);
+    }
 
     #[test]
     fn renders_tabs_as_spaces() {

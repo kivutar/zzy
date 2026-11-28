@@ -223,3 +223,12 @@ menu.copy_link:
 link.open_hint:
   en: "%{key}+click to open"
   ja: "%{key}+クリックで開く"
+settings.zen_mode:
+  en: Zen Mode
+  ja: 禅モード
+settings.window_decorations:
+  en: Window Decorations
+  ja: ウィンドウ装飾
+choice.client_decorations:
+  en: Drawn by zzy
+  ja: zzy が描画
