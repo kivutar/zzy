@@ -715,7 +715,8 @@ fn main() {
             cx.open_window(window_options, |window, cx| {
                 let view = cx.new(|cx| Zzy::new(settings, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
-            })?;
+            })
+            .await?;
 
             Ok::<_, anyhow::Error>(())
         })
