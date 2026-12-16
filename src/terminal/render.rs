@@ -1,4 +1,4 @@
-use super::hyperlink::openable_url;
+use super::hyperlink::{openable_url, Link};
 use super::{
     input::selection_columns, viewport_start, BufferSnapshot, TerminalEventProxy, TerminalView,
 };
@@ -7,8 +7,8 @@ use crate::settings::ScrollbarVisibility;
 use crate::theme::ThemeChoice;
 use alacritty_terminal::{
     grid::Dimensions,
-    index::{Column, Line},
-    term::cell::{Flags, Hyperlink},
+    index::{Column, Line, Point as AlacPoint},
+    term::cell::Flags,
     term::Term,
     vte::ansi,
 };
@@ -45,7 +45,7 @@ impl TerminalView {
         start_line: usize,
         end_line: usize,
         // The link under the pointer: its cells are underlined.
-        hovered_link: Option<&Hyperlink>,
+        hovered_link: Option<&Link>,
     ) -> BufferSnapshot {
         let content = term.renderable_content();
         let palette =
@@ -76,7 +76,9 @@ impl TerminalView {
                     && cursor.point.column == Column(col_idx)
                     && cursor.shape != ansi::CursorShape::Hidden;
                 let mut style = cell.flags & TEXT_STYLE;
-                if hovered_link.is_some() && cell.hyperlink().as_ref() == hovered_link {
+                if hovered_link.is_some_and(|link| {
+                    link.covers(cell, AlacPoint::new(grid_line, Column(col_idx)))
+                }) {
                     style |= Flags::UNDERLINE;
                 }
                 if is_cursor {
@@ -448,7 +450,7 @@ impl TerminalView {
     /// the link itself.
     fn render_link_preview(
         &self,
-        link: Option<&Hyperlink>,
+        link: Option<&Link>,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let link = link?;

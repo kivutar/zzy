@@ -73,9 +73,9 @@ pub struct TerminalView {
     /// Where the pointer is over the terminal, for the link preview.
     hover_position: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// The link under the pointer, re-read from the grid on every frame.
-    hovered_link: Option<alacritty_terminal::term::cell::Hyperlink>,
+    hovered_link: Option<hyperlink::Link>,
     /// The link under the last right click, for the context menu.
-    context_link: Option<alacritty_terminal::term::cell::Hyperlink>,
+    context_link: Option<hyperlink::Link>,
 }
 
 #[derive(Clone)]

@@ -11,8 +11,10 @@ Features:
 - Tabs
 - Themes and adjustable window opacity, with background blur
 - A red window tint while running as root, and a green one during SSH sessions
-- Clickable links (OSC 8): hover to see where they lead, Ctrl+click to open
-  HTTP(S) links in your browser, even from an SSH session
+- Clickable links: URLs in the output (such as the one `git push` prints to
+  open a pull request) and links programs mark with OSC 8. Hover to see where
+  they lead, Ctrl+click to open HTTP(S) links in your browser, even from an
+  SSH session
 - Settings editable from a built-in panel, saved to
   `~/.config/zzy/settings.toml`
 - English and Japanese interface, following the system language by default
